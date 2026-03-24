@@ -9,6 +9,7 @@ bin/gstack-global-discover
 .gstack-worktrees/
 /tmp/
 *.log
+supabase/.temp/
 bun.lock
 *.bun-build
 .env

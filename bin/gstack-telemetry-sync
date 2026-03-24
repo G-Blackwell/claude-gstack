@@ -76,18 +76,15 @@ while IFS= read -r LINE; do
   echo "$LINE" | grep -q '^{' || continue
 
   # Strip local-only fields + map JSONL field names to Postgres column names
+  # Backward compat: map old installation_id → install_fingerprint for unsent entries
   CLEAN="$(echo "$LINE" | sed \
     -e 's/,"_repo_slug":"[^"]*"//g' \
     -e 's/,"_branch":"[^"]*"//g' \
     -e 's/"v":/"schema_version":/g' \
     -e 's/"ts":/"event_timestamp":/g' \
     -e 's/"sessions":/"concurrent_sessions":/g' \
+    -e 's/"installation_id":/"install_fingerprint":/g' \
     -e 's/,"repo":"[^"]*"//g')"
-
-  # If anonymous tier, strip installation_id
-  if [ "$TIER" = "anonymous" ]; then
-    CLEAN="$(echo "$CLEAN" | sed 's/,"installation_id":"[^"]*"//g; s/,"installation_id":null//g')"
-  fi
 
   if [ "$FIRST" = "true" ]; then
     FIRST=false
@@ -118,7 +115,26 @@ HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
 # ─── Update cursor on success (2xx) ─────────────────────────
 case "$HTTP_CODE" in
   2*) NEW_CURSOR=$(( CURSOR + COUNT ))
-      echo "$NEW_CURSOR" > "$CURSOR_FILE" 2>/dev/null || true ;;
+      echo "$NEW_CURSOR" > "$CURSOR_FILE" 2>/dev/null || true
+
+      # Ping update_checks (install base proxy)
+      GSTACK_VERSION="$(cat "$GSTACK_DIR/VERSION" 2>/dev/null | tr -d '[:space:]' || echo "unknown")"
+      _OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+      curl -sf --max-time 5 \
+        -X POST "${ENDPOINT}/update_checks" \
+        -H "Content-Type: application/json" \
+        -H "apikey: ${ANON_KEY}" \
+        -H "Authorization: Bearer ${ANON_KEY}" \
+        -H "Prefer: return=minimal" \
+        -d "{\"gstack_version\":\"$GSTACK_VERSION\",\"os\":\"$_OS\"}" \
+        >/dev/null 2>&1 || true
+
+      # Trigger community backup if community tier
+      BACKUP_CMD="$GSTACK_DIR/bin/gstack-community-backup"
+      if [ "$TIER" = "community" ] && [ -x "$BACKUP_CMD" ]; then
+        "$BACKUP_CMD" 2>/dev/null &
+      fi
+      ;;
 esac
 
 # Update rate limit marker
