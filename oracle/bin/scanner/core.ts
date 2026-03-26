@@ -238,15 +238,22 @@ export function buildImportGraph(
       ) {
         const arg = node.arguments[0];
         if (ts.isStringLiteral(arg)) {
-          // Only add to static imports if the import() is eager (top-level).
-          // Deferred imports (inside arrow functions, function expressions, etc.)
-          // are lazy-loaded at runtime and should not be static graph edges.
+          // Resolve the import path for ALL dynamic imports (eager and deferred).
+          // Only eager imports get added to node.imports (static graph edges).
+          // All dynamic imports get resolved_files for reachability analysis.
+          const resolvedPath = resolveImportSpecifier(arg.text, sourceFile, root, program);
           if (!isDeferredImport(node)) {
-            resolveAndAddImport(
-              arg.text, sourceFile, root, program, imports, unresolvedImports
-            );
+            if (resolvedPath) {
+              imports.push(resolvedPath);
+            } else if (isLocalSpecifier(arg.text)) {
+              unresolvedImports.push({ specifier: arg.text, reason: "unresolved" });
+            }
           }
-          dynamicImports.push({ expression: arg.text, resolvable: true });
+          dynamicImports.push({
+            expression: arg.text,
+            resolvable: !!resolvedPath,
+            resolved_files: resolvedPath ? [resolvedPath] : undefined,
+          });
         } else {
           const text = arg.getText(sourceFile);
           unresolvedImports.push({
@@ -316,6 +323,40 @@ export function buildImportGraph(
   return { graph, skippedFiles };
 }
 
+/** Check if an import specifier is local (relative, aliased, or absolute path) */
+function isLocalSpecifier(specifier: string): boolean {
+  return (
+    specifier.startsWith(".") ||
+    specifier.startsWith("/") ||
+    specifier.startsWith("@/") ||
+    specifier.startsWith("~/")
+  );
+}
+
+/**
+ * Resolve an import specifier to a relative file path within the project.
+ * Returns null if the specifier resolves to an external library, node_modules,
+ * a path outside the project root, or cannot be resolved at all.
+ */
+function resolveImportSpecifier(
+  specifier: string,
+  sourceFile: ts.SourceFile,
+  root: string,
+  program: ts.Program
+): string | null {
+  const resolved = ts.resolveModuleName(
+    specifier,
+    sourceFile.fileName,
+    program.getCompilerOptions(),
+    ts.sys
+  );
+  if (!resolved.resolvedModule) return null;
+  if (resolved.resolvedModule.isExternalLibraryImport) return null;
+  const relPath = path.relative(root, resolved.resolvedModule.resolvedFileName);
+  if (relPath.startsWith("..") || relPath.includes("node_modules")) return null;
+  return relPath;
+}
+
 function resolveAndAddImport(
   specifier: string,
   sourceFile: ts.SourceFile,
@@ -324,39 +365,10 @@ function resolveAndAddImport(
   imports: string[],
   unresolvedImports: UnresolvedImport[]
 ): void {
-  if (
-    !specifier.startsWith(".") &&
-    !specifier.startsWith("/") &&
-    !specifier.startsWith("@/") &&
-    !specifier.startsWith("~/")
-  ) {
-    const resolved = ts.resolveModuleName(
-      specifier,
-      sourceFile.fileName,
-      program.getCompilerOptions(),
-      ts.sys
-    );
-    if (resolved.resolvedModule && !resolved.resolvedModule.isExternalLibraryImport) {
-      const relPath = path.relative(root, resolved.resolvedModule.resolvedFileName);
-      if (!relPath.startsWith("..") && !relPath.includes("node_modules")) {
-        imports.push(relPath);
-      }
-    }
-    return;
-  }
-
-  const resolved = ts.resolveModuleName(
-    specifier,
-    sourceFile.fileName,
-    program.getCompilerOptions(),
-    ts.sys
-  );
-  if (resolved.resolvedModule) {
-    const relPath = path.relative(root, resolved.resolvedModule.resolvedFileName);
-    if (!relPath.startsWith("..") && !relPath.includes("node_modules")) {
-      imports.push(relPath);
-    }
-  } else {
+  const resolved = resolveImportSpecifier(specifier, sourceFile, root, program);
+  if (resolved) {
+    imports.push(resolved);
+  } else if (isLocalSpecifier(specifier)) {
     unresolvedImports.push({ specifier, reason: "unresolved" });
   }
 }
@@ -523,15 +535,17 @@ export function unifiedTraversal(
     });
   }
 
-  // DFS per route to compute branch membership and depth
+  // DFS per route to compute branch membership and depth (uncapped)
   for (const [routePath, pageFile] of routeRoots) {
     const branch = branches.get(routePath)!;
     const visited = new Set<string>();
+    const fileDepths = new Map<string, number>();
 
     function dfs(file: string, depth: number): void {
       if (visited.has(file)) return;
       visited.add(file);
       reachable.add(file);
+      fileDepths.set(file, depth);
 
       // Track route membership
       if (!routeMembership.has(file)) {
@@ -545,10 +559,6 @@ export function unifiedTraversal(
 
       const node = graph[file];
       if (!node) return;
-
-      // Respect MEGA depth cap
-      const classification = classify(branch.totalLines + node.lines);
-      if (classification === "mega" && depth >= megaDepthCap) return;
 
       for (const imp of node.imports) {
         dfs(imp, depth + 1);
@@ -564,12 +574,64 @@ export function unifiedTraversal(
     for (const f of branch.files) {
       totalLines += graph[f]?.lines || 0;
     }
+
+    // Post-hoc MEGA depth pruning: classify the route from its true total,
+    // then remove files beyond the depth cap. This is deterministic — unlike
+    // a running-total approach which depends on DFS traversal order.
+    const classification = classify(totalLines);
+    if (classification === "mega") {
+      for (const f of [...branch.files]) {
+        if ((fileDepths.get(f) || 0) > megaDepthCap) {
+          branch.files.delete(f);
+        }
+      }
+      // Recompute after pruning
+      totalLines = 0;
+      for (const f of branch.files) {
+        totalLines += graph[f]?.lines || 0;
+      }
+      branch.maxDepth = Math.min(branch.maxDepth, megaDepthCap);
+    }
+
     branch.totalLines = totalLines;
     branch.fileCount = branch.files.size;
   }
 
   // BFS from entry points for reachability (doesn't add to any route branch)
-  const queue = [...entryPoints];
+  bfsReachability(graph, reachable, entryPoints, false);
+
+  // Dynamic import reachability: lazy-loaded files (React.lazy, () => import())
+  // should be reachable (not flagged as dead) even though they aren't static
+  // graph edges. Seeds = resolved_files from all reachable files' dynamic_imports.
+  const dynamicSeeds: string[] = [];
+  for (const file of reachable) {
+    const node = graph[file];
+    if (!node?.dynamic_imports) continue;
+    for (const di of node.dynamic_imports) {
+      if (di.resolved_files) {
+        for (const rf of di.resolved_files) {
+          if (!reachable.has(rf)) dynamicSeeds.push(rf);
+        }
+      }
+    }
+  }
+  bfsReachability(graph, reachable, dynamicSeeds, true);
+
+  return { branches, reachable, routeMembership };
+}
+
+/**
+ * BFS reachability expansion from seed files.
+ * When followDynamic is true, also follows dynamic_imports.resolved_files
+ * (for marking lazy-loaded files as reachable).
+ */
+function bfsReachability(
+  graph: Record<string, FileNode>,
+  reachable: Set<string>,
+  seeds: string[],
+  followDynamic: boolean
+): void {
+  const queue = [...seeds];
   while (queue.length > 0) {
     const file = queue.shift()!;
     if (reachable.has(file)) continue;
@@ -579,9 +641,16 @@ export function unifiedTraversal(
     for (const imp of node.imports) {
       if (!reachable.has(imp)) queue.push(imp);
     }
+    if (followDynamic && node.dynamic_imports) {
+      for (const di of node.dynamic_imports) {
+        if (di.resolved_files) {
+          for (const rf of di.resolved_files) {
+            if (!reachable.has(rf)) queue.push(rf);
+          }
+        }
+      }
+    }
   }
-
-  return { branches, reachable, routeMembership };
 }
 
 // ─── Tarjan's SCC (Circular Dependency Detection) ───────────────────────────

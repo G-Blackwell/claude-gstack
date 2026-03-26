@@ -49,15 +49,16 @@ import { discoverNonTsFiles } from "./scanner/non-ts";
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 const FIXTURES = path.join(__dirname, "__fixtures__");
 
-function makeGraph(entries: Record<string, { lines: number; imports: string[] }>): Record<string, FileNode> {
+function makeGraph(entries: Record<string, { lines: number; imports: string[]; dynamic_imports?: import("./scanner/core").DynamicImport[] }>): Record<string, FileNode> {
   const graph: Record<string, FileNode> = {};
-  for (const [file, { lines, imports }] of Object.entries(entries)) {
+  for (const [file, { lines, imports, dynamic_imports }] of Object.entries(entries)) {
     graph[file] = {
       lines,
       content_hash: file,
       imports,
       unresolved_imports: [],
       is_css: file.endsWith(".css") || file.endsWith(".scss"),
+      dynamic_imports,
     };
   }
   return graph;
@@ -186,7 +187,7 @@ describe("core: unifiedTraversal()", () => {
   });
 
   test("respects MEGA depth cap", () => {
-    // Create a deep chain that crosses into MEGA territory
+    // Create a deep chain that crosses into MEGA territory (total: 3400L = mega)
     const graph = makeGraph({
       "root.ts": { lines: 2500, imports: ["d1.ts"] },
       "d1.ts": { lines: 200, imports: ["d2.ts"] },
@@ -196,12 +197,148 @@ describe("core: unifiedTraversal()", () => {
       "d5.ts": { lines: 100, imports: [] },
     });
     const routeRoots = new Map([["/mega", "root.ts"]]);
-    // With depth cap of 4, d5.ts should be excluded from the branch
+    // With depth cap of 4, d5.ts (depth 5) should be excluded from the branch
     const result = unifiedTraversal(graph, routeRoots, [], 4);
     const branch = result.branches.get("/mega")!;
-    // d5.ts is at depth 5 and total lines > 3000 (mega), so should be excluded
-    expect(branch.files.has("root.ts")).toBe(true);
-    expect(branch.files.has("d1.ts")).toBe(true);
+    expect(branch.files.has("root.ts")).toBe(true);   // depth 0
+    expect(branch.files.has("d1.ts")).toBe(true);      // depth 1
+    expect(branch.files.has("d4.ts")).toBe(true);      // depth 4 (at cap)
+    expect(branch.files.has("d5.ts")).toBe(false);     // depth 5 (beyond cap, pruned)
+    expect(branch.maxDepth).toBe(4);
+  });
+
+  test("post-hoc prune: mega route with many files beyond depth cap", () => {
+    // Wide tree: root has 3 children, each with children — total well over 3000L
+    const graph = makeGraph({
+      "root.ts": { lines: 1000, imports: ["a1.ts", "b1.ts", "c1.ts"] },
+      "a1.ts": { lines: 500, imports: ["a2.ts"] },
+      "a2.ts": { lines: 500, imports: ["a3.ts"] },
+      "a3.ts": { lines: 300, imports: [] },  // depth 3
+      "b1.ts": { lines: 500, imports: ["b2.ts"] },
+      "b2.ts": { lines: 300, imports: [] },  // depth 2
+      "c1.ts": { lines: 500, imports: ["c2.ts"] },
+      "c2.ts": { lines: 400, imports: ["c3.ts"] },
+      "c3.ts": { lines: 200, imports: [] },  // depth 3
+    });
+    // Total: 4200L = mega. With cap of 2, files at depth > 2 pruned
+    const routeRoots = new Map([["/wide", "root.ts"]]);
+    const result = unifiedTraversal(graph, routeRoots, [], 2);
+    const branch = result.branches.get("/wide")!;
+    expect(branch.files.has("root.ts")).toBe(true);  // depth 0
+    expect(branch.files.has("a1.ts")).toBe(true);    // depth 1
+    expect(branch.files.has("a2.ts")).toBe(true);    // depth 2 (at cap)
+    expect(branch.files.has("a3.ts")).toBe(false);   // depth 3 (pruned)
+    expect(branch.files.has("c3.ts")).toBe(false);   // depth 3 (pruned)
+    expect(branch.maxDepth).toBe(2);
+  });
+
+  test("non-mega route is NOT depth-capped", () => {
+    // Total: 160L — well below mega threshold, all depths preserved
+    const graph = makeGraph({
+      "root.ts": { lines: 10, imports: ["d1.ts"] },
+      "d1.ts": { lines: 10, imports: ["d2.ts"] },
+      "d2.ts": { lines: 10, imports: ["d3.ts"] },
+      "d3.ts": { lines: 10, imports: ["d4.ts"] },
+      "d4.ts": { lines: 10, imports: ["d5.ts"] },
+      "d5.ts": { lines: 10, imports: ["d6.ts"] },
+      "d6.ts": { lines: 10, imports: ["d7.ts"] },
+      "d7.ts": { lines: 10, imports: ["d8.ts"] },
+      "d8.ts": { lines: 10, imports: ["d9.ts"] },
+      "d9.ts": { lines: 10, imports: ["d10.ts"] },
+      "d10.ts": { lines: 10, imports: ["d11.ts"] },
+      "d11.ts": { lines: 10, imports: ["d12.ts"] },
+      "d12.ts": { lines: 10, imports: ["d13.ts"] },
+      "d13.ts": { lines: 10, imports: ["d14.ts"] },
+      "d14.ts": { lines: 10, imports: ["d15.ts"] },
+      "d15.ts": { lines: 10, imports: [] },
+    });
+    const routeRoots = new Map([["/deep", "root.ts"]]);
+    const result = unifiedTraversal(graph, routeRoots, [], 4);
+    const branch = result.branches.get("/deep")!;
+    expect(branch.files.has("d15.ts")).toBe(true); // depth 15, no cap because not mega
+    expect(branch.maxDepth).toBe(15);
+    expect(branch.fileCount).toBe(16);
+  });
+
+  test("single mega file at root", () => {
+    const graph = makeGraph({
+      "huge.ts": { lines: 3500, imports: ["child.ts"] },
+      "child.ts": { lines: 10, imports: [] },
+    });
+    const routeRoots = new Map([["/huge", "huge.ts"]]);
+    // Cap at 0 means only depth 0 files kept — child is at depth 1
+    // But default cap is 4, so child at depth 1 is fine
+    const result = unifiedTraversal(graph, routeRoots, [], 4);
+    const branch = result.branches.get("/huge")!;
+    expect(branch.files.has("huge.ts")).toBe(true);
+    expect(branch.files.has("child.ts")).toBe(true); // depth 1, within cap
+  });
+
+  test("deferred dynamic import targets are reachable", () => {
+    const graph = makeGraph({
+      "main.ts": { lines: 10, imports: [], dynamic_imports: [
+        { expression: "./lazy.ts", resolvable: true, resolved_files: ["lazy.ts"] },
+      ] },
+      "lazy.ts": { lines: 50, imports: [] },
+    });
+    const routeRoots = new Map([["/", "main.ts"]]);
+    const result = unifiedTraversal(graph, routeRoots, []);
+    expect(result.reachable.has("lazy.ts")).toBe(true);
+    // lazy.ts should NOT be in the route branch (it's deferred)
+    const branch = result.branches.get("/")!;
+    expect(branch.files.has("lazy.ts")).toBe(false);
+  });
+
+  test("transitive static imports of dynamic targets are reachable", () => {
+    // main --(dynamic)--> lazy --(static)--> util
+    const graph = makeGraph({
+      "main.ts": { lines: 10, imports: [], dynamic_imports: [
+        { expression: "./lazy.ts", resolvable: true, resolved_files: ["lazy.ts"] },
+      ] },
+      "lazy.ts": { lines: 50, imports: ["util.ts"] },
+      "util.ts": { lines: 20, imports: [] },
+    });
+    const routeRoots = new Map([["/", "main.ts"]]);
+    const result = unifiedTraversal(graph, routeRoots, []);
+    expect(result.reachable.has("lazy.ts")).toBe(true);
+    expect(result.reachable.has("util.ts")).toBe(true);
+  });
+
+  test("transitive dynamic→dynamic chain is reachable", () => {
+    // main --(dynamic)--> A --(dynamic)--> B
+    const graph = makeGraph({
+      "main.ts": { lines: 10, imports: [], dynamic_imports: [
+        { expression: "./A.ts", resolvable: true, resolved_files: ["A.ts"] },
+      ] },
+      "A.ts": { lines: 30, imports: [], dynamic_imports: [
+        { expression: "./B.ts", resolvable: true, resolved_files: ["B.ts"] },
+      ] },
+      "B.ts": { lines: 20, imports: [] },
+    });
+    const routeRoots = new Map([["/", "main.ts"]]);
+    const result = unifiedTraversal(graph, routeRoots, []);
+    expect(result.reachable.has("A.ts")).toBe(true);
+    expect(result.reachable.has("B.ts")).toBe(true);
+  });
+
+  test("MEGA cap + dynamic reachability: capped files still reachable", () => {
+    // Mega route: files beyond depth cap are pruned from branch but stay reachable.
+    // Dynamic imports from pruned files should also be reachable.
+    const graph = makeGraph({
+      "root.ts": { lines: 2500, imports: ["d1.ts"] },
+      "d1.ts": { lines: 300, imports: ["d2.ts"] },
+      "d2.ts": { lines: 300, imports: [], dynamic_imports: [
+        { expression: "./lazy-deep.ts", resolvable: true, resolved_files: ["lazy-deep.ts"] },
+      ] },
+      "lazy-deep.ts": { lines: 50, imports: [] },
+    });
+    const routeRoots = new Map([["/mega", "root.ts"]]);
+    // Cap at 1: d2.ts (depth 2) is pruned from branch
+    const result = unifiedTraversal(graph, routeRoots, [], 1);
+    const branch = result.branches.get("/mega")!;
+    expect(branch.files.has("d2.ts")).toBe(false);     // pruned from branch
+    expect(result.reachable.has("d2.ts")).toBe(true);  // but still reachable
+    expect(result.reachable.has("lazy-deep.ts")).toBe(true); // dynamic target also reachable
   });
 });
 
@@ -769,5 +906,81 @@ describe("buildImportGraph — deferred dynamic imports", () => {
     const classLoader = graph["src/class-loader.ts"];
     expect(classLoader.dynamic_imports).toBeDefined();
     expect(classLoader.dynamic_imports!.length).toBeGreaterThanOrEqual(1);
+  });
+
+  test("resolved_files populated for deferred imports", () => {
+    const { graph } = buildImportGraph(DEFERRED_FIXTURE, tsconfigPath, {});
+
+    // route-map has 3 deferred imports: pages/A, B, C
+    const routeMap = graph["src/route-map.ts"];
+    expect(routeMap.dynamic_imports).toBeDefined();
+    const resolvedRouteMapDynImports = routeMap.dynamic_imports!.filter(
+      d => d.resolved_files && d.resolved_files.length > 0
+    );
+    // All 3 page imports should have resolved_files populated
+    expect(resolvedRouteMapDynImports.length).toBe(3);
+    const resolvedPaths = resolvedRouteMapDynImports.flatMap(d => d.resolved_files!);
+    expect(resolvedPaths.some(f => f.includes("pages/A"))).toBe(true);
+    expect(resolvedPaths.some(f => f.includes("pages/B"))).toBe(true);
+    expect(resolvedPaths.some(f => f.includes("pages/C"))).toBe(true);
+
+    // class-loader has 1 deferred import: pages/C
+    const classLoader = graph["src/class-loader.ts"];
+    const resolvedClassLoaderDynImports = classLoader.dynamic_imports!.filter(
+      d => d.resolved_files && d.resolved_files.length > 0
+    );
+    expect(resolvedClassLoaderDynImports.length).toBe(1);
+    expect(resolvedClassLoaderDynImports[0].resolved_files![0]).toContain("pages/C");
+  });
+
+  test("integration: deferred-imports fixture all pages reachable", () => {
+    const { graph } = buildImportGraph(DEFERRED_FIXTURE, tsconfigPath, {});
+
+    // Set up routes: main.ts as the only route root
+    const routeRoots = new Map<string, string>();
+    routeRoots.set("/main", "src/main.ts");
+
+    // Entry points include main.ts, iife.ts (top-level side effect file)
+    const entryPoints = ["src/main.ts", "src/iife.ts"];
+    const { reachable } = unifiedTraversal(graph, routeRoots, entryPoints);
+
+    // Page A: reachable via main.ts eager top-level import()
+    expect(reachable.has("src/pages/A.tsx")).toBe(true);
+    // Page B: reachable via iife.ts (IIFE = eager) OR via route-map dynamic_imports.resolved_files
+    expect(reachable.has("src/pages/B.tsx")).toBe(true);
+    // Page C: reachable via route-map or class-loader dynamic_imports.resolved_files
+    expect(reachable.has("src/pages/C.tsx")).toBe(true);
+
+    // Core fixture files reachable via entry points and static imports
+    expect(reachable.has("src/main.ts")).toBe(true);
+    expect(reachable.has("src/route-map.ts")).toBe(true);
+    expect(reachable.has("src/iife.ts")).toBe(true);
+    // class-loader.ts is NOT imported by any entry point — legitimately unreachable
+    // (in a real app it would be imported somewhere; here it's a standalone fixture file)
+  });
+
+  test("resolveAndAddImport refactor parity — static imports produce same graph", () => {
+    const { graph } = buildImportGraph(DEFERRED_FIXTURE, tsconfigPath, {});
+
+    // main.ts has a static import of route-map — must be in imports[]
+    const main = graph["src/main.ts"];
+    expect(main.imports).toContain("src/route-map.ts");
+
+    // main.ts has an eager top-level import() of pages/A — must be in imports[]
+    expect(main.imports).toContain("src/pages/A.tsx");
+
+    // route-map.ts has NO static imports (all are deferred arrow functions)
+    const routeMap = graph["src/route-map.ts"];
+    const pageImports = routeMap.imports.filter(i => i.includes("pages/"));
+    expect(pageImports).toHaveLength(0);
+
+    // iife.ts: IIFE import() is eager — pages/B should be in static imports
+    const iife = graph["src/iife.ts"];
+    expect(iife.imports).toContain("src/pages/B.tsx");
+
+    // class-loader.ts: class method import() is deferred — pages/C should NOT be in static imports
+    const classLoader = graph["src/class-loader.ts"];
+    const classLoaderPageImports = classLoader.imports.filter(i => i.includes("pages/"));
+    expect(classLoaderPageImports).toHaveLength(0);
   });
 });
