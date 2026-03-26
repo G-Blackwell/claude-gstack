@@ -1197,7 +1197,7 @@ After updating, check if any features are eligible for compression:
 
 Eligible features get compressed to a one-liner:
 ```markdown
-### F001: {Name} [SHIPPED] — {one-line summary}; category: {cat}; patterns: {patterns}; Connections: {connections}; Depends on: {deps}
+### F001: {Name} [SHIPPED] — {one-line summary}; category: {cat}; patterns: {patterns}; Connections: {connections}; Depends on: {deps}; docs: {inventory/F001-feature-slug.md | none}
 ```
 
 **Size budget:** If PRODUCT_MAP.md exceeds 200 lines after the update, aggressively
