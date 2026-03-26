@@ -188,8 +188,9 @@ export function buildImportGraph(
     }
   }
 
-  // Create program
+  // Create program and trigger binding (sets parent pointers needed by isDeferredImport)
   const program = ts.createProgram(fileNames, compilerOptions);
+  program.getTypeChecker();
 
   for (const sourceFile of program.getSourceFiles()) {
     const filePath = sourceFile.fileName;
@@ -237,9 +238,14 @@ export function buildImportGraph(
       ) {
         const arg = node.arguments[0];
         if (ts.isStringLiteral(arg)) {
-          resolveAndAddImport(
-            arg.text, sourceFile, root, program, imports, unresolvedImports
-          );
+          // Only add to static imports if the import() is eager (top-level).
+          // Deferred imports (inside arrow functions, function expressions, etc.)
+          // are lazy-loaded at runtime and should not be static graph edges.
+          if (!isDeferredImport(node)) {
+            resolveAndAddImport(
+              arg.text, sourceFile, root, program, imports, unresolvedImports
+            );
+          }
           dynamicImports.push({ expression: arg.text, resolvable: true });
         } else {
           const text = arg.getText(sourceFile);
@@ -353,6 +359,55 @@ function resolveAndAddImport(
   } else {
     unresolvedImports.push({ specifier, reason: "unresolved" });
   }
+}
+
+/**
+ * Check if an import() call is inside a deferred context (arrow function,
+ * function expression, method) — meaning it's lazy-loaded at runtime, not
+ * eagerly loaded at module init.
+ *
+ * Handles the IIFE exception: (async () => { await import('...') })() is eager
+ * because the wrapping function is immediately invoked.
+ */
+export function isDeferredImport(node: ts.Node): boolean {
+  let current = node.parent;
+  while (current) {
+    if (ts.isSourceFile(current)) break;
+
+    if (
+      ts.isArrowFunction(current) ||
+      ts.isFunctionExpression(current) ||
+      ts.isFunctionDeclaration(current) ||
+      ts.isMethodDeclaration(current)
+    ) {
+      // IIFE check: if this function is immediately called, it's eager
+      const parent = current.parent;
+      if (
+        parent &&
+        ts.isCallExpression(parent) &&
+        parent.expression === current
+      ) {
+        // The function itself is the callee — it's an IIFE, keep walking up
+        current = parent.parent;
+        continue;
+      }
+      // Also handle parenthesized IIFEs: (async () => { ... })()
+      if (
+        parent &&
+        ts.isParenthesizedExpression(parent) &&
+        parent.parent &&
+        ts.isCallExpression(parent.parent) &&
+        parent.parent.expression === parent
+      ) {
+        current = parent.parent.parent;
+        continue;
+      }
+      return true; // genuinely deferred
+    }
+
+    current = current.parent;
+  }
+  return false; // top-level — eager
 }
 
 /** Resolve a glob pattern to matching files relative to project root */

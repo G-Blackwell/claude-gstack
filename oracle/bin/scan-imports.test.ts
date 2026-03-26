@@ -12,12 +12,14 @@ import * as fs from "fs";
 // ─── Scanner module imports ──────────────────────────────────────────────────
 import {
   findTsFiles,
+  buildImportGraph,
   unifiedTraversal,
   findCircularDeps,
   classify,
   estimateSessions,
   computeContentHash,
   findEntryPoints,
+  isDeferredImport,
   BASE_BUDGET,
   EASY_THRESHOLD,
   MEDIUM_THRESHOLD,
@@ -609,5 +611,163 @@ describe("integration: css-project pipeline", () => {
     // Both should exist
     expect(tsFiles.length).toBeGreaterThan(0);
     expect(Object.keys(cssGraph).length).toBeGreaterThan(0);
+  });
+});
+
+// ─── Deferred Dynamic Import Tests ──────────────────────────────────────────
+import * as ts from "typescript";
+
+/** Helper: parse a TS snippet, find the import() CallExpression, and run isDeferredImport */
+function checkDeferred(code: string): boolean {
+  const sf = ts.createSourceFile("test.ts", code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  let result: boolean | null = null;
+
+  function visit(node: ts.Node) {
+    if (
+      ts.isCallExpression(node) &&
+      node.expression.kind === ts.SyntaxKind.ImportKeyword
+    ) {
+      result = isDeferredImport(node);
+      return; // found it
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(sf);
+
+  if (result === null) throw new Error("No import() found in snippet");
+  return result;
+}
+
+describe("isDeferredImport", () => {
+  test("top-level import() is NOT deferred (eager)", () => {
+    expect(checkDeferred(`import('./foo');`)).toBe(false);
+  });
+
+  test("arrow function body import() IS deferred", () => {
+    expect(checkDeferred(`const fn = () => import('./foo');`)).toBe(true);
+  });
+
+  test("function expression body import() IS deferred", () => {
+    expect(checkDeferred(`const fn = function() { return import('./foo'); };`)).toBe(true);
+  });
+
+  test("class method body import() IS deferred", () => {
+    expect(checkDeferred(`class C { load() { return import('./foo'); } }`)).toBe(true);
+  });
+
+  test("IIFE import() is NOT deferred (eager)", () => {
+    expect(checkDeferred(`(async () => { await import('./foo'); })();`)).toBe(false);
+  });
+
+  test("stops at SourceFile boundary — top-level is eager", () => {
+    expect(checkDeferred(`const x = import('./foo');`)).toBe(false);
+  });
+});
+
+describe("buildImportGraph — deferred dynamic imports", () => {
+  const DEFERRED_FIXTURE = path.join(FIXTURES, "deferred-imports");
+  const tsconfigPath = path.join(DEFERRED_FIXTURE, "tsconfig.json");
+
+  test("route-map () => import() values NOT in static imports", () => {
+    const { graph } = buildImportGraph(DEFERRED_FIXTURE, tsconfigPath, {});
+    const routeMap = graph["src/route-map.ts"];
+    expect(routeMap).toBeDefined();
+    // Static imports should NOT contain any pages (they're all in arrow functions)
+    const pageImports = routeMap.imports.filter(i => i.includes("pages/"));
+    expect(pageImports).toHaveLength(0);
+  });
+
+  test("route-map () => import() values ARE in dynamic_imports", () => {
+    const { graph } = buildImportGraph(DEFERRED_FIXTURE, tsconfigPath, {});
+    const routeMap = graph["src/route-map.ts"];
+    expect(routeMap).toBeDefined();
+    expect(routeMap.dynamic_imports).toBeDefined();
+    const dynamicPages = routeMap.dynamic_imports!.filter(d => d.expression.includes("pages/"));
+    expect(dynamicPages.length).toBeGreaterThanOrEqual(3); // A, B, C
+    expect(dynamicPages.every(d => d.resolvable)).toBe(true);
+  });
+
+  test("top-level import() still in static imports (eager)", () => {
+    const { graph } = buildImportGraph(DEFERRED_FIXTURE, tsconfigPath, {});
+    const main = graph["src/main.ts"];
+    expect(main).toBeDefined();
+    // main.ts has top-level import('./pages/A') — should be in static imports
+    const pageImports = main.imports.filter(i => i.includes("pages/A"));
+    expect(pageImports.length).toBeGreaterThanOrEqual(1);
+  });
+
+  test("IIFE import() still in static imports (eager)", () => {
+    const { graph } = buildImportGraph(DEFERRED_FIXTURE, tsconfigPath, {});
+    const iife = graph["src/iife.ts"];
+    expect(iife).toBeDefined();
+    // iife.ts has (async () => { await import('./pages/B') })() — IIFE = eager
+    const pageImports = iife.imports.filter(i => i.includes("pages/B"));
+    expect(pageImports.length).toBeGreaterThanOrEqual(1);
+  });
+
+  test("static import X from '...' is unaffected", () => {
+    const { graph } = buildImportGraph(DEFERRED_FIXTURE, tsconfigPath, {});
+    const main = graph["src/main.ts"];
+    expect(main).toBeDefined();
+    // main.ts has: import { routes } from './route-map' — always static
+    const routeMapImport = main.imports.filter(i => i.includes("route-map"));
+    expect(routeMapImport.length).toBeGreaterThanOrEqual(1);
+  });
+
+  test("class method import() NOT in static imports (deferred)", () => {
+    const { graph } = buildImportGraph(DEFERRED_FIXTURE, tsconfigPath, {});
+    const classLoader = graph["src/class-loader.ts"];
+    expect(classLoader).toBeDefined();
+    // class method body — deferred
+    const pageImports = classLoader.imports.filter(i => i.includes("pages/"));
+    expect(pageImports).toHaveLength(0);
+    // But should be in dynamic_imports
+    expect(classLoader.dynamic_imports).toBeDefined();
+    const dynamicPages = classLoader.dynamic_imports!.filter(d => d.expression.includes("pages/"));
+    expect(dynamicPages.length).toBeGreaterThanOrEqual(1);
+  });
+
+  test("branch_lines for page importing route-map is NOT inflated", () => {
+    const { graph } = buildImportGraph(DEFERRED_FIXTURE, tsconfigPath, {});
+
+    // Simulate: main.ts imports route-map.ts. Without the fix, route-map's
+    // lazy imports would pull in all pages. With the fix, only eager deps count.
+    const routeRoots = new Map<string, string>();
+    routeRoots.set("/main", "src/main.ts");
+
+    const entryPoints = ["src/main.ts"];
+    const { branches } = unifiedTraversal(graph, routeRoots, entryPoints);
+
+    const mainBranch = branches.get("/main");
+    expect(mainBranch).toBeDefined();
+
+    // Total lines in fixture is small, but the key assertion:
+    // main → route-map should NOT pull in pages B and C (only A via top-level import)
+    const files = [...mainBranch!.files];
+    const hasPageB = files.some(f => f.includes("pages/B"));
+    const hasPageC = files.some(f => f.includes("pages/C"));
+    expect(hasPageB).toBe(false); // B is only in IIFE (separate file) and route-map (deferred)
+    expect(hasPageC).toBe(false); // C is only in class-loader (deferred)
+  });
+
+  test("dynamic_imports metadata preserved for all patterns", () => {
+    const { graph } = buildImportGraph(DEFERRED_FIXTURE, tsconfigPath, {});
+
+    // Every file with import() should have dynamic_imports entries
+    const routeMap = graph["src/route-map.ts"];
+    expect(routeMap.dynamic_imports).toBeDefined();
+    expect(routeMap.dynamic_imports!.length).toBeGreaterThanOrEqual(3);
+
+    const main = graph["src/main.ts"];
+    expect(main.dynamic_imports).toBeDefined();
+    expect(main.dynamic_imports!.length).toBeGreaterThanOrEqual(1);
+
+    const iife = graph["src/iife.ts"];
+    expect(iife.dynamic_imports).toBeDefined();
+    expect(iife.dynamic_imports!.length).toBeGreaterThanOrEqual(1);
+
+    const classLoader = graph["src/class-loader.ts"];
+    expect(classLoader.dynamic_imports).toBeDefined();
+    expect(classLoader.dynamic_imports!.length).toBeGreaterThanOrEqual(1);
   });
 });
