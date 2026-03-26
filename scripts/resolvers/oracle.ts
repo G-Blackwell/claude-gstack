@@ -60,17 +60,24 @@ If B: Continue without product context. Do not re-offer during this session.
 Read PRODUCT_MAP.md. Before presenting any planning output, generate an **intelligence brief**
 for the feature being designed/reviewed.
 
-**Staleness check:** Compare the bash breadcrumb timestamp against recent git history:
+**Active staleness sync (#15):** Compare the bash breadcrumb timestamp against recent git history:
 \`\`\`bash
 eval "$(~/.claude/skills/gstack/bin/gstack-slug 2>/dev/null)"
 _PM_TS=$(cat ~/.gstack/projects/$SLUG/.product-map-last-write 2>/dev/null || echo "1970-01-01T00:00:00Z")
-_GIT_TS=$(git log -1 --format=%aI 2>/dev/null || echo "1970-01-01T00:00:00Z")
+_COMMIT_COUNT=$(git rev-list --count --after="$_PM_TS" HEAD 2>/dev/null || echo "0")
 echo "PRODUCT_MAP_LAST_WRITE: $_PM_TS"
-echo "GIT_LAST_COMMIT: $_GIT_TS"
+echo "COMMITS_SINCE_LAST_WRITE: $_COMMIT_COUNT"
 \`\`\`
 
-If git commits are newer than the breadcrumb, warn:
-"Product map may be out of date. Run \`/oracle update\` to sync."
+**Staleness response (active, not just a warning):**
+- **≤5 commits:** No action needed — map is fresh.
+- **>5 and ≤20 commits:** Auto-run lightweight reconciliation inline. Read the commit
+  messages since the last write (\`git log --oneline --after="$_PM_TS"\`), identify which
+  features were affected, and update the product map entries silently before presenting
+  the intelligence brief. This is equivalent to a mini \`/oracle update\` — no user prompt.
+- **>20 commits:** Warn: "Product map is significantly stale ({N} commits since last sync).
+  Auto-reconciling the most recent 20 commits. Consider running \`/oracle refresh\` for a
+  full resync." Then reconcile the last 20 commits as above.
 
 **Intelligence brief format:**
 
@@ -98,16 +105,29 @@ IDENTITY: {project name}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 \`\`\`
 
-**Spot-check verification:** For each feature referenced in CONNECTIONS or DEPENDENCIES,
-grep the codebase for key components listed in that feature's entry. Cap at **5 components**
-total per brief (prioritize DEPENDENCIES over CONNECTIONS when the cap is reached).
+**Spot-check verification (#17):** For each feature referenced in CONNECTIONS or DEPENDENCIES,
+grep the codebase for key components listed in that feature's entry. Cap at **15 components**
+total per brief (prioritize DEPENDENCIES first, then CONNECTIONS). Present verification
+results with ✓/⚠ markers per component. For \`--thorough\` mode (pre-ship verification),
+check ALL components in all referenced features — no cap.
 
 - Found → \`✓ verified\`
 - Not found → \`⚠ stale\` (flag: "Component {name} not found — entry may be outdated")
 
-**Anti-pattern enforcement:** Scan the current plan/diff for keywords matching anti-pattern
-tags in the product map. For each match:
-\`⛔ ANTI-PATTERN WARNING: {description}. Proven alternative: {alternative} ({features}).\`
+**Anti-pattern enforcement (#18 — fuzzy matching):** Scan the current plan/diff for keywords
+matching anti-pattern tags in the product map. Use three matching strategies:
+
+1. **Exact match:** Tag keyword appears verbatim in the plan/diff.
+2. **Synonym expansion:** Use this built-in synonym map:
+   - "iteration" ↔ "churn" ↔ "loop" ↔ "rework"
+   - "migration" ↔ "schema" ↔ "database change"
+   - "duplication" ↔ "copy-paste" ↔ "DRY violation"
+   - "performance" ↔ "slow" ↔ "bottleneck" ↔ "latency"
+   - "coupling" ↔ "dependency" ↔ "tight coupling"
+3. **Fuzzy match:** Levenshtein distance ≤2 on tags (catches typos and minor variations).
+
+For each match:
+\`⛔ ANTI-PATTERN WARNING: {description}. Proven alternative: {alternative} ({features}). [match: {exact|synonym|fuzzy}]\`
 
 **Dependency check:** When the current plan modifies files associated with a feature that
 appears in any other feature's \`depends_on\` list, warn:
@@ -201,20 +221,28 @@ Based on what happened during this skill session:
 
 6. **Connections:** Add any connections to other features discovered during the session.
 
-### Step 4: Progressive compression check
+### Step 4: Tiered progressive compression (#13)
 
-After updating, check if any features are eligible for compression:
-- Status = \`SHIPPED\`
-- Shipped date > 3 months ago
-- NOT referenced in any other feature's \`**Connections:**\` or \`**Depends on:**\` fields
+After updating, apply 3-level compression based on feature age and connectivity:
 
-Eligible features get compressed to a one-liner:
+**Level 0 (Full entry):** Active features, recently shipped, or recently referenced.
+Keep all fields: purpose, category, data, patterns, components, decisions, connections,
+depends_on, anti-patterns.
+
+**Level 1 (Compact entry):** Shipped >2 months ago AND referenced by other features.
+Keep only: purpose, category, connections, depends_on, patterns. Drop: components,
+decisions, data. Add \`docs:\` field pointing to Tier 2 on-disk doc if it exists.
+
+**Level 2 (One-liner):** Shipped >3 months ago AND NOT referenced by other features.
+Compress to:
 \`\`\`markdown
 ### F001: {Name} [SHIPPED] — {one-line summary}; category: {cat}; patterns: {patterns}; Connections: {connections}; Depends on: {deps}; docs: {inventory/F001-feature-slug.md | none}
 \`\`\`
 
-**Size budget:** If PRODUCT_MAP.md exceeds 200 lines after the update, aggressively
-compress: lower the threshold from 3 months to 2 months.
+**Dynamic budget enforcement:**
+- If PRODUCT_MAP.md exceeds 200 lines after update: compress Level 0 → Level 1 first.
+- If still over 200 lines: compress Level 1 → Level 2.
+- Lower the age thresholds: 2mo → 1mo for Level 1, 3mo → 2mo for Level 2.
 
 ### Step 5: Identity scoring
 
@@ -223,15 +251,49 @@ the product map's feature entries). Group and calculate percentages.
 
 Update the \`## Identity\` section with category percentages. **Suppress if < 3 features.**
 
-### Step 6: Write and breadcrumb
+### Step 6: Acquire lock, write, and breadcrumb (#16)
+
+**Before writing, acquire a file lock** to prevent concurrent sessions from corrupting the map:
+
+\`\`\`bash
+eval "$(~/.claude/skills/gstack/bin/gstack-slug 2>/dev/null)"
+LOCK_FILE="$HOME/.gstack/projects/$SLUG/.product-map.lock"
+LOCK_DATA='{"pid":'$$',"timestamp":"'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"}'
+
+# Atomic lock creation — O_CREAT|O_EXCL prevents TOCTOU race
+if (set -o noclobber && echo "$LOCK_DATA" > "$LOCK_FILE") 2>/dev/null; then
+  echo "LOCK_ACQUIRED"
+else
+  # Check if lock is stale (>10 min old or dead PID)
+  if [ -f "$LOCK_FILE" ]; then
+    LOCK_AGE=$(( $(date +%s) - $(stat -f %m "$LOCK_FILE" 2>/dev/null || stat -c %Y "$LOCK_FILE" 2>/dev/null || echo 0) ))
+    LOCK_PID=$(grep -o '"pid":[0-9]*' "$LOCK_FILE" 2>/dev/null | grep -o '[0-9]*')
+    if [ "$LOCK_AGE" -gt 600 ] || ([ -n "$LOCK_PID" ] && ! kill -0 "$LOCK_PID" 2>/dev/null); then
+      rm -f "$LOCK_FILE"
+      if (set -o noclobber && echo "$LOCK_DATA" > "$LOCK_FILE") 2>/dev/null; then
+        echo "LOCK_ACQUIRED (stale lock broken)"
+      else
+        echo "LOCK_FAILED"
+      fi
+    else
+      echo "LOCK_FAILED (active session)"
+    fi
+  fi
+fi
+\`\`\`
+
+- If \`LOCK_ACQUIRED\`: proceed with the write.
+- If \`LOCK_FAILED\`: skip the write, warn: "Another Claude Code session is updating the
+  product map. Skipping write to avoid conflicts."
 
 1. Write PRODUCT_MAP.md using the Write tool. This is a **silent update** — do not ask
    the user for permission or confirmation.
 
-2. Write the bash breadcrumb:
+2. Write the bash breadcrumb and **release the lock**:
 \`\`\`bash
 eval "$(~/.claude/skills/gstack/bin/gstack-slug 2>/dev/null)"
 echo "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > ~/.gstack/projects/$SLUG/.product-map-last-write
+rm -f "$HOME/.gstack/projects/$SLUG/.product-map.lock"
 \`\`\`
 
 ### Step 7: Schema version check

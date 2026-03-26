@@ -80,6 +80,8 @@ echo "LAST_WRITE: $_PM_TS"
 | `/oracle update` | **Update** (sync recent git history) |
 | `/oracle stats` | **Stats** (product health dashboard) |
 | `/oracle stats --scan` | **Stats** (codebase health from scan data) |
+| `/oracle export` | **Export** (.oracle/ directory with .md + .json) |
+| `/oracle bootstrap --shared` | **Shared Map** (init .oracle/ for team sharing) |
 | `/oracle {question}` | **Query** (answer with product context) |
 
 ---
@@ -112,11 +114,25 @@ git log --since=6.months --name-only --format="" | sort | uniq -c | sort -rn | h
 3. Use first commit date per directory as feature creation date.
 4. Identify patterns by scanning for repeated component structures across features.
 
-**Code-only fallback** (when git history is sparse or commit messages are unconventional):
-1. Scan `src/` directory structure for feature-like directories (pages/, components/, hooks/, services/)
-2. Group files by co-location: files in the same directory or sharing a common prefix = one feature
-3. Check route definitions in the router config to identify page-level features
-4. Flag: "Identified from file structure only. Review carefully."
+**Enhanced code-only fallback (#14)** (when git history is sparse/absent or commit messages are unconventional):
+1. **Directory structure analysis:** Scan `src/` for feature-like directories:
+   - `src/pages/` → each subdirectory = route/page feature
+   - `src/components/` → component count indicates feature complexity
+   - `src/hooks/` → custom hook patterns
+   - `src/services/` or `src/lib/` → service layer features
+2. **package.json dependency inference:** Infer feature categories from dependencies:
+   - `@tiptap/*`, `prosemirror-*` → rich text editor feature
+   - `stripe`, `@stripe/*` → payments feature
+   - `@supabase/*` → database/auth feature
+   - `react-router`, `@tanstack/react-router` → routing infrastructure
+   - `chart.js`, `recharts`, `d3` → data visualization feature
+   - `@dnd-kit/*`, `react-beautiful-dnd` → drag-and-drop feature
+3. **File count + line count per subtree:** Estimate feature boundaries by size.
+   Directories with >500 lines are likely distinct features.
+4. **README/CHANGELOG scanning:** Extract feature names and dates from documentation.
+5. **Import graph clustering:** If tsconfig exists, use the import graph from `/oracle scan`
+   to group files into feature clusters. Files with >3 shared imports cluster together.
+6. Flag: "Identified from file structure + dependency analysis. Review carefully."
 
 **Target accuracy: >80%** (correctly identified features / total features confirmed by user).
 
@@ -693,6 +709,74 @@ If the user asks to update or correct a feature entry via query mode:
 **The product map is a mirror of reality, not a roadmap.** It documents what IS in the
 codebase, not what SHOULD be. Planning and aspirations belong in design docs
 (`/office-hours`) and CEO plans (`/plan-ceo-review`), never in the product map.
+
+---
+
+## Phase 8: Export Mode (`/oracle export`) (#11)
+
+Export the product map in portable, non-Claude-Code formats.
+
+1. Generate `.oracle/PRODUCT_MAP.md` — human-readable product map (same format as the
+   internal map but cleaned up for external consumption).
+
+2. Generate `.oracle/PRODUCT_MAP.json` — machine-readable structured JSON:
+```json
+{
+  "schema_version": 1,
+  "exported_at": "ISO8601",
+  "project": "project-name",
+  "features": [
+    {
+      "id": "F001",
+      "name": "Feature Name",
+      "status": "SHIPPED",
+      "purpose": "...",
+      "category": "...",
+      "data": "...",
+      "patterns": ["..."],
+      "components": ["..."],
+      "decisions": ["..."],
+      "connections": ["F002", "F003"],
+      "depends_on": ["F004"],
+      "anti_patterns": [],
+      "shipped": "2026-01-15"
+    }
+  ],
+  "reusable_patterns": [...],
+  "anti_patterns": [...],
+  "identity": { "categories": { "data-views": 35, "content-editor": 25, ... } },
+  "arc": "..."
+}
+```
+
+3. Create `.oracle/` directory if it doesn't exist. Add `.oracle/.gitkeep`.
+
+4. Copy any Tier 2 inventory docs to `.oracle/inventory/` for completeness.
+
+5. Confirm to user: "Exported to `.oracle/` — both .md and .json formats. These files
+   are git-trackable and readable by any tool."
+
+---
+
+## Phase 9: Shared Map Mode (`/oracle bootstrap --shared`) (#12)
+
+Initialize the shared product map system.
+
+1. Create `.oracle/` directory in repo root with `.gitkeep`.
+2. Copy current PRODUCT_MAP.md to `.oracle/PRODUCT_MAP.md`.
+3. The WRITE resolver (Step 6) now dual-writes:
+   - `~/.claude/projects/$SLUG/PRODUCT_MAP.md` — local cache for fast reads
+   - `.oracle/PRODUCT_MAP.md` — team-shared source of truth (git-tracked)
+4. Auto-stage `.oracle/` for commit.
+
+**Merge semantics on READ:** When `.oracle/PRODUCT_MAP.md` exists in the repo:
+1. Read both the local cache and the repo version.
+2. If they differ, merge by feature ID — take the newer entry per feature
+   (compare `Shipped:` dates or last-modified timestamps from the file).
+3. Use the merged result as the active product map.
+
+This ensures team members who don't use Claude Code still get the product map via git,
+and Claude Code users get automatic merging of concurrent edits.
 
 ---
 
