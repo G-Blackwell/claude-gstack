@@ -1,0 +1,700 @@
+/**
+ * scanner/core.ts — Core interfaces, graph construction, and unified traversal
+ *
+ * This module provides:
+ * - All shared interfaces (FileNode, RouteEntry, etc.)
+ * - Import graph construction using TypeScript compiler API
+ * - Unified graph traversal (replaces buildBranch + findDeadFiles BFS)
+ * - Classification and session estimation
+ */
+
+import * as ts from "typescript";
+import * as path from "path";
+import * as fs from "fs";
+import * as crypto from "crypto";
+
+// ─── Constants ──────────────────────────────────────────────────────────────
+export const BASE_BUDGET = 3000;
+export const TOKEN_RATIO_MAP_TO_SOURCE = 3;
+export const EASY_THRESHOLD = 800;
+export const MEDIUM_THRESHOLD = 2500;
+export const MEGA_TRACE_DEPTH_CAP = 4;
+export const MAX_FILE_DISCOVERY_DEPTH = 8;
+
+// ─── Interfaces ─────────────────────────────────────────────────────────────
+export interface FileNode {
+  lines: number;
+  content_hash: string;
+  imports: string[];
+  unresolved_imports: UnresolvedImport[];
+  dynamic_imports?: DynamicImport[];
+  is_css?: boolean;
+}
+
+export interface UnresolvedImport {
+  specifier: string;
+  reason: string;
+}
+
+export interface DynamicImport {
+  expression: string;
+  resolvable: boolean;
+  resolved_files?: string[];
+}
+
+export interface DiscoveredRoute {
+  routePath: string;
+  type: "page" | "api" | "worker";
+  pageFile: string;
+}
+
+export interface RouteEntry {
+  path: string;
+  type: "page" | "api" | "worker";
+  page_file: string;
+  branch_lines: number;
+  branch_files: number;
+  branch_depth: number;
+  trace_depth_cap?: number;
+  classification: "easy" | "medium" | "hard" | "mega" | "unknown";
+  session_slots: number;
+  status: "not_started" | "partial" | "complete";
+}
+
+export interface CircularDep {
+  files: string[];
+  severity: "high" | "medium" | "low";
+  cycle_length: number;
+}
+
+export interface DeadFile {
+  file: string;
+  confidence: "high" | "medium" | "low";
+  lines: number;
+}
+
+export interface NonTsFile {
+  file: string;
+  language: string;
+  lines: number;
+}
+
+export interface ScanManifest {
+  schema_version: number;
+  scanned_at: string;
+  project: string;
+  total_files: number;
+  total_lines: number;
+  routes: RouteEntry[];
+  circular_deps: CircularDep[];
+  dead_files: DeadFile[];
+  unresolved_imports: { file: string; import: string; reason: string }[];
+  skipped_files: { file: string; reason: string }[];
+  non_ts_files: NonTsFile[];
+  import_graph: Record<string, FileNode>;
+  estimated_sessions: {
+    easy: number;
+    medium: number;
+    hard: number;
+    mega: number;
+    total_min: number;
+    total_max: number;
+  };
+  content_hash: string;
+  git_frequency_available: boolean;
+  git_frequency_error?: string;
+  monorepo?: {
+    detected: boolean;
+    type?: string;
+    packages?: string[];
+  };
+}
+
+export interface BranchResult {
+  totalLines: number;
+  fileCount: number;
+  maxDepth: number;
+  files: Set<string>;
+}
+
+export interface TraversalResult {
+  branches: Map<string, BranchResult>;
+  reachable: Set<string>;
+  routeMembership: Map<string, Set<string>>;
+}
+
+// ─── CLI Options ────────────────────────────────────────────────────────────
+export interface ScanOptions {
+  tsconfigPath: string;
+  projectRoot: string;
+  maxDepth: number;
+  megaDepthCap: number;
+  noCss: boolean;
+  noMonorepo: boolean;
+  noEval: boolean;
+  noNonTs: boolean;
+}
+
+// ─── Import Graph Construction ──────────────────────────────────────────────
+export function buildImportGraph(
+  root: string,
+  configPath: string,
+  viteAliases: Record<string, string>
+): {
+  graph: Record<string, FileNode>;
+  skippedFiles: { file: string; reason: string }[];
+} {
+  const graph: Record<string, FileNode> = {};
+  const skippedFiles: { file: string; reason: string }[] = [];
+
+  // Parse tsconfig
+  let compilerOptions: ts.CompilerOptions = {};
+  let fileNames: string[] = [];
+
+  if (fs.existsSync(configPath)) {
+    const configFile = ts.readConfigFile(configPath, ts.sys.readFile);
+    if (!configFile.error) {
+      const parsed = ts.parseJsonConfigFileContent(
+        configFile.config,
+        ts.sys,
+        root
+      );
+      compilerOptions = parsed.options;
+      fileNames = parsed.fileNames;
+    }
+  }
+
+  if (fileNames.length === 0) {
+    fileNames = findTsFiles(root, 0, MAX_FILE_DISCOVERY_DEPTH);
+  }
+
+  // Merge Vite aliases into compiler options paths
+  if (Object.keys(viteAliases).length > 0) {
+    const existingPaths = compilerOptions.paths || {};
+    for (const [alias, target] of Object.entries(viteAliases)) {
+      const relTarget = path.relative(compilerOptions.baseUrl || root, target);
+      const key = `${alias}/*`;
+      if (!existingPaths[key]) {
+        existingPaths[key] = [`${relTarget}/*`];
+      }
+      const exactKey = alias;
+      if (!existingPaths[exactKey]) {
+        existingPaths[exactKey] = [`${relTarget}/index`];
+      }
+    }
+    compilerOptions.paths = existingPaths;
+    if (!compilerOptions.baseUrl) {
+      compilerOptions.baseUrl = root;
+    }
+  }
+
+  // Create program
+  const program = ts.createProgram(fileNames, compilerOptions);
+
+  for (const sourceFile of program.getSourceFiles()) {
+    const filePath = sourceFile.fileName;
+    if (filePath.includes("node_modules") || filePath.endsWith(".d.ts"))
+      continue;
+
+    const relPath = path.relative(root, filePath);
+    if (relPath.startsWith("..")) continue;
+
+    const content = sourceFile.getFullText();
+    const lines = content.split("\n").length;
+    const contentHash = crypto
+      .createHash("sha256")
+      .update(content)
+      .digest("hex")
+      .substring(0, 12);
+
+    const imports: string[] = [];
+    const unresolvedImports: UnresolvedImport[] = [];
+    const dynamicImports: DynamicImport[] = [];
+
+    // Walk the AST for import declarations
+    ts.forEachChild(sourceFile, function visit(node) {
+      // import ... from "..."
+      if (ts.isImportDeclaration(node) && node.moduleSpecifier) {
+        const specifier = (node.moduleSpecifier as ts.StringLiteral).text;
+        resolveAndAddImport(
+          specifier, sourceFile, root, program, imports, unresolvedImports
+        );
+      }
+
+      // export ... from "..."
+      if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
+        const specifier = (node.moduleSpecifier as ts.StringLiteral).text;
+        resolveAndAddImport(
+          specifier, sourceFile, root, program, imports, unresolvedImports
+        );
+      }
+
+      // Dynamic import: import("...")
+      if (
+        ts.isCallExpression(node) &&
+        node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+        node.arguments.length === 1
+      ) {
+        const arg = node.arguments[0];
+        if (ts.isStringLiteral(arg)) {
+          resolveAndAddImport(
+            arg.text, sourceFile, root, program, imports, unresolvedImports
+          );
+          dynamicImports.push({ expression: arg.text, resolvable: true });
+        } else {
+          const text = arg.getText(sourceFile);
+          unresolvedImports.push({
+            specifier: `import(${text})`,
+            reason: "dynamic_variable_path",
+          });
+          dynamicImports.push({ expression: text, resolvable: false });
+        }
+      }
+
+      // require("...")
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "require" &&
+        node.arguments.length === 1
+      ) {
+        const arg = node.arguments[0];
+        if (ts.isStringLiteral(arg)) {
+          resolveAndAddImport(
+            arg.text, sourceFile, root, program, imports, unresolvedImports
+          );
+        } else {
+          unresolvedImports.push({
+            specifier: `require(${arg.getText(sourceFile)})`,
+            reason: "dynamic_variable_path",
+          });
+        }
+      }
+
+      // import.meta.glob("...") — Vite glob imports (#4)
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "glob" &&
+        ts.isMetaProperty(node.expression.expression) &&
+        node.arguments.length >= 1
+      ) {
+        const arg = node.arguments[0];
+        if (ts.isStringLiteral(arg)) {
+          const globPattern = arg.text;
+          const resolvedFiles = resolveGlobPattern(globPattern, root, relPath);
+          dynamicImports.push({
+            expression: `import.meta.glob("${globPattern}")`,
+            resolvable: true,
+            resolved_files: resolvedFiles,
+          });
+          // Add resolved files as imports
+          for (const f of resolvedFiles) {
+            if (!imports.includes(f)) imports.push(f);
+          }
+        }
+      }
+
+      ts.forEachChild(node, visit);
+    });
+
+    graph[relPath] = {
+      lines,
+      content_hash: contentHash,
+      imports: [...new Set(imports)],
+      unresolved_imports: unresolvedImports,
+      dynamic_imports: dynamicImports.length > 0 ? dynamicImports : undefined,
+    };
+  }
+
+  return { graph, skippedFiles };
+}
+
+function resolveAndAddImport(
+  specifier: string,
+  sourceFile: ts.SourceFile,
+  root: string,
+  program: ts.Program,
+  imports: string[],
+  unresolvedImports: UnresolvedImport[]
+): void {
+  if (
+    !specifier.startsWith(".") &&
+    !specifier.startsWith("/") &&
+    !specifier.startsWith("@/") &&
+    !specifier.startsWith("~/")
+  ) {
+    const resolved = ts.resolveModuleName(
+      specifier,
+      sourceFile.fileName,
+      program.getCompilerOptions(),
+      ts.sys
+    );
+    if (resolved.resolvedModule && !resolved.resolvedModule.isExternalLibraryImport) {
+      const relPath = path.relative(root, resolved.resolvedModule.resolvedFileName);
+      if (!relPath.startsWith("..") && !relPath.includes("node_modules")) {
+        imports.push(relPath);
+      }
+    }
+    return;
+  }
+
+  const resolved = ts.resolveModuleName(
+    specifier,
+    sourceFile.fileName,
+    program.getCompilerOptions(),
+    ts.sys
+  );
+  if (resolved.resolvedModule) {
+    const relPath = path.relative(root, resolved.resolvedModule.resolvedFileName);
+    if (!relPath.startsWith("..") && !relPath.includes("node_modules")) {
+      imports.push(relPath);
+    }
+  } else {
+    unresolvedImports.push({ specifier, reason: "unresolved" });
+  }
+}
+
+/** Resolve a glob pattern to matching files relative to project root */
+function resolveGlobPattern(
+  pattern: string,
+  root: string,
+  sourceRelPath: string
+): string[] {
+  const files: string[] = [];
+  // Convert glob to a directory + extension filter
+  // e.g., "./*.ts" → scan current dir for .ts files
+  // e.g., "./pages/**/*.tsx" → scan pages dir recursively for .tsx files
+  const sourceDir = path.dirname(path.join(root, sourceRelPath));
+
+  // Simple glob resolution: handle ./dir/*.ext and ./dir/**/*.ext patterns
+  const globMatch = pattern.match(/^(\.\/[^*]*?)(?:\*\*\/)?(\*\.(\w+))$/);
+  if (!globMatch) return files;
+
+  const baseDir = path.resolve(sourceDir, globMatch[1]);
+  const ext = globMatch[3];
+  const recursive = pattern.includes("**");
+
+  try {
+    collectFiles(baseDir, ext, recursive, root, files);
+  } catch {
+    // glob pattern didn't match any directory
+  }
+
+  return files;
+}
+
+function collectFiles(
+  dir: string,
+  ext: string,
+  recursive: boolean,
+  root: string,
+  files: string[]
+): void {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory() && recursive) {
+      collectFiles(full, ext, recursive, root, files);
+    } else if (entry.isFile() && entry.name.endsWith(`.${ext}`)) {
+      files.push(path.relative(root, full));
+    }
+  }
+}
+
+// ─── File Discovery (fallback when no tsconfig) ────────────────────────────
+export function findTsFiles(dir: string, depth = 0, maxDepth = MAX_FILE_DISCOVERY_DEPTH): string[] {
+  if (depth > maxDepth) return [];
+  const files: string[] = [];
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return files;
+  }
+
+  for (const entry of entries) {
+    if (
+      entry.name === "node_modules" ||
+      entry.name === ".git" ||
+      entry.name === "dist" ||
+      entry.name === "build" ||
+      entry.name === ".next"
+    )
+      continue;
+
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...findTsFiles(full, depth + 1, maxDepth));
+    } else if (/\.(tsx?|jsx?)$/.test(entry.name) && !entry.name.endsWith(".d.ts")) {
+      files.push(full);
+    }
+  }
+  return files;
+}
+
+// ─── Unified Graph Traversal ────────────────────────────────────────────────
+/**
+ * Single-pass traversal that computes:
+ * 1. Per-route branch membership (files, lines, depth)
+ * 2. Global reachability (for dead code detection)
+ * 3. Per-file route membership (which routes include each file)
+ *
+ * Replaces: buildBranch() + findDeadFiles() BFS + getGitFrequency() branch calls
+ * Complexity: O(N + E) where N=nodes, E=edges
+ */
+export function unifiedTraversal(
+  graph: Record<string, FileNode>,
+  routeRoots: Map<string, string>, // routePath → pageFile
+  entryPoints: string[],
+  megaDepthCap: number = MEGA_TRACE_DEPTH_CAP
+): TraversalResult {
+  const branches = new Map<string, BranchResult>();
+  const reachable = new Set<string>();
+  const routeMembership = new Map<string, Set<string>>();
+
+  // Initialize branches for each route
+  for (const [routePath, pageFile] of routeRoots) {
+    branches.set(routePath, {
+      totalLines: 0,
+      fileCount: 0,
+      maxDepth: 0,
+      files: new Set<string>(),
+    });
+  }
+
+  // DFS per route to compute branch membership and depth
+  for (const [routePath, pageFile] of routeRoots) {
+    const branch = branches.get(routePath)!;
+    const visited = new Set<string>();
+
+    function dfs(file: string, depth: number): void {
+      if (visited.has(file)) return;
+      visited.add(file);
+      reachable.add(file);
+
+      // Track route membership
+      if (!routeMembership.has(file)) {
+        routeMembership.set(file, new Set());
+      }
+      routeMembership.get(file)!.add(routePath);
+
+      // Add to branch
+      branch.files.add(file);
+      if (depth > branch.maxDepth) branch.maxDepth = depth;
+
+      const node = graph[file];
+      if (!node) return;
+
+      // Respect MEGA depth cap
+      const classification = classify(branch.totalLines + node.lines);
+      if (classification === "mega" && depth >= megaDepthCap) return;
+
+      for (const imp of node.imports) {
+        dfs(imp, depth + 1);
+      }
+    }
+
+    if (graph[pageFile]) {
+      dfs(pageFile, 0);
+    }
+
+    // Compute total lines for the branch
+    let totalLines = 0;
+    for (const f of branch.files) {
+      totalLines += graph[f]?.lines || 0;
+    }
+    branch.totalLines = totalLines;
+    branch.fileCount = branch.files.size;
+  }
+
+  // BFS from entry points for reachability (doesn't add to any route branch)
+  const queue = [...entryPoints];
+  while (queue.length > 0) {
+    const file = queue.shift()!;
+    if (reachable.has(file)) continue;
+    reachable.add(file);
+    const node = graph[file];
+    if (!node) continue;
+    for (const imp of node.imports) {
+      if (!reachable.has(imp)) queue.push(imp);
+    }
+  }
+
+  return { branches, reachable, routeMembership };
+}
+
+// ─── Tarjan's SCC (Circular Dependency Detection) ───────────────────────────
+export function findCircularDeps(graph: Record<string, FileNode>): CircularDep[] {
+  const indices = new Map<string, number>();
+  const lowlinks = new Map<string, number>();
+  const onStack = new Set<string>();
+  const stack: string[] = [];
+  const sccs: string[][] = [];
+  let index = 0;
+
+  function strongconnect(v: string): void {
+    indices.set(v, index);
+    lowlinks.set(v, index);
+    index++;
+    stack.push(v);
+    onStack.add(v);
+
+    const node = graph[v];
+    if (node) {
+      for (const w of node.imports) {
+        if (!graph[w]) continue;
+        if (!indices.has(w)) {
+          strongconnect(w);
+          lowlinks.set(v, Math.min(lowlinks.get(v)!, lowlinks.get(w)!));
+        } else if (onStack.has(w)) {
+          lowlinks.set(v, Math.min(lowlinks.get(v)!, indices.get(w)!));
+        }
+      }
+    }
+
+    if (lowlinks.get(v) === indices.get(v)) {
+      const scc: string[] = [];
+      let w: string;
+      do {
+        w = stack.pop()!;
+        onStack.delete(w);
+        scc.push(w);
+      } while (w !== v);
+      if (scc.length > 1) {
+        sccs.push(scc);
+      }
+    }
+  }
+
+  for (const v of Object.keys(graph)) {
+    if (!indices.has(v)) {
+      strongconnect(v);
+    }
+  }
+
+  return sccs.map((scc) => {
+    const len = scc.length;
+    let severity: "high" | "medium" | "low";
+    if (len <= 2) severity = "high";
+    else if (len <= 4) severity = "medium";
+    else severity = "low";
+    return { files: scc, severity, cycle_length: len };
+  });
+}
+
+// ─── Classification ─────────────────────────────────────────────────────────
+export function classify(branchLines: number): "easy" | "medium" | "hard" | "mega" {
+  if (branchLines < EASY_THRESHOLD) return "easy";
+  if (branchLines < MEDIUM_THRESHOLD) return "medium";
+  if (branchLines <= BASE_BUDGET) return "hard";
+  return "mega";
+}
+
+// ─── Session Estimation ─────────────────────────────────────────────────────
+export function estimateSessions(routes: RouteEntry[]): ScanManifest["estimated_sessions"] {
+  const tiers = { easy: 0, medium: 0, hard: 0, mega: 0 };
+
+  for (const r of routes) {
+    if (r.classification === "unknown") continue;
+    tiers[r.classification] += r.session_slots;
+  }
+
+  const easy = Math.ceil(tiers.easy);
+  const medium = Math.ceil(tiers.medium);
+  const hard = Math.ceil(tiers.hard);
+  const mega = Math.ceil(tiers.mega);
+  const totalMax = easy + medium + hard + mega;
+  const totalMin = Math.floor(totalMax * 0.7);
+
+  return { easy, medium, hard, mega, total_min: totalMin, total_max: totalMax };
+}
+
+// ─── Git Frequency Sort ─────────────────────────────────────────────────────
+export function getGitFrequency(
+  root: string,
+  routes: RouteEntry[],
+  branches: Map<string, BranchResult>
+): { freqMap: Map<string, number>; available: boolean; error?: string } {
+  const freqMap = new Map<string, number>();
+
+  try {
+    const result = Bun.spawnSync(
+      ["git", "log", "--since=30.days", "--name-only", "--format="],
+      { cwd: root }
+    );
+    const output = result.stdout.toString();
+
+    if (!output.trim()) {
+      return { freqMap, available: false, error: "no recent commits in last 30 days" };
+    }
+
+    const fileCounts = new Map<string, number>();
+    for (const line of output.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      fileCounts.set(trimmed, (fileCounts.get(trimmed) || 0) + 1);
+    }
+
+    // For each route, sum commit counts of all files in its branch (from unified traversal)
+    for (const route of routes) {
+      const branch = branches.get(route.path);
+      if (!branch) continue;
+      let totalCommits = 0;
+      for (const f of branch.files) {
+        totalCommits += fileCounts.get(f) || 0;
+      }
+      freqMap.set(route.path, totalCommits);
+    }
+
+    return { freqMap, available: true };
+  } catch (e) {
+    const errorMsg = e instanceof Error ? e.message : "unknown error";
+    console.error(
+      `Warning: git history unavailable — sorting by branch size instead. (${errorMsg})`
+    );
+    return { freqMap, available: false, error: errorMsg };
+  }
+}
+
+// ─── Content Hash ───────────────────────────────────────────────────────────
+export function computeContentHash(graph: Record<string, FileNode>): string {
+  const hashInput = Object.entries(graph)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([f, n]) => `${f}:${n.content_hash}`)
+    .join("\n");
+  return crypto
+    .createHash("sha256")
+    .update(hashInput)
+    .digest("hex")
+    .substring(0, 16);
+}
+
+// ─── Entry Points ───────────────────────────────────────────────────────────
+export function findEntryPoints(graph: Record<string, FileNode>): string[] {
+  const entryPatterns = [
+    "src/main.ts", "src/main.tsx", "src/index.ts", "src/index.tsx",
+    "src/App.ts", "src/App.tsx", "src/app.ts", "src/app.tsx",
+  ];
+  const entries: string[] = [];
+  for (const p of entryPatterns) {
+    if (graph[p]) entries.push(p);
+  }
+  // Also add config files
+  for (const f of Object.keys(graph)) {
+    if (
+      f.includes("vite.config") ||
+      f.includes("tailwind.config") ||
+      f.includes("postcss.config") ||
+      f.includes("vitest.config")
+    ) {
+      entries.push(f);
+    }
+  }
+  return entries;
+}
