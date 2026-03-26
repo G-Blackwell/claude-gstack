@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.11.20.0] - 2026-03-26 — Product Conscience
+
+`/oracle` gives gstack persistent product memory. Every planning, review, and shipping session now starts with an intelligence brief — connections to related features, dependency warnings, anti-pattern enforcement — and silently updates the product map when done. The scanner component uses TypeScript AST analysis for import graph construction, multi-framework route discovery, circular dependency detection, and dead code identification.
+
+### Added
+
+- **/oracle skill** with 7 operational modes: bootstrap (git heuristics), scan (AST-powered import graph), inventory (budgeted deep page-by-page docs), refresh, update, stats, and query.
+- **Product Conscience resolvers** (`{{PRODUCT_CONSCIENCE_READ}}` and `{{PRODUCT_CONSCIENCE_WRITE}}`) embedded across 8 existing skills — product awareness is automatic and invisible.
+- **AST-powered codebase scanner** (`scan-imports.ts`) — TypeScript compiler API for import graph analysis, route discovery across 10 framework conventions, Tarjan's SCC for circular dependencies, BFS reachability for dead code, git-frequency sorting, and content hashing.
+- **Import graph visualizer** (`visualize-graph.ts`) — generates interactive HTML/SVG route dependency graphs.
+- **Intelligence brief** at the start of every planning/review/shipping session — surfaces feature connections, dependency warnings, reusable patterns, and anti-pattern enforcement.
+- **Verify-before-write rule** — product map only reflects verified code reality, never aspirational state.
+- **Progressive compression** with docs field — SHIPPED features >3 months old compress to one-liners, preserving Tier 2 inventory doc references.
+- **Dynamic category taxonomy** — categories emerge from the codebase rather than a fixed list.
+- **Feature lifecycle tracking** — PLANNED → IN REVIEW → SHIPPED/TESTED/REVIEWED with per-skill status transitions.
+- **`gstack-global-discover`** utility for cross-project product map discovery.
+
 ## [0.11.19.0] - 2026-03-24
 
 ### Fixed
