@@ -61,12 +61,17 @@ export async function handleMetaCommand(
     case 'status': {
       const page = bm.getPage();
       const tabs = bm.getTabCount();
-      return [
+      const lines = [
         `Status: healthy`,
         `URL: ${page.url()}`,
         `Tabs: ${tabs}`,
         `PID: ${process.pid}`,
-      ].join('\n');
+      ];
+      if (bm.getIsPersistentMode()) {
+        lines.push(`Mode: persistent-profile`);
+        lines.push(`Profile: ${process.env.BROWSE_PROFILE_DIR || 'unknown'}`);
+      }
+      return lines.join('\n');
     }
 
     case 'url': {
