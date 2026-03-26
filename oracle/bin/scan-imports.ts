@@ -134,7 +134,7 @@ function main(): void {
   }
 
   // Discover routes
-  const discoveredRoutes = discoverRoutes(projectRoot, detection);
+  const discoveredRoutes = discoverRoutes(projectRoot, detection, viteAliases);
 
   // Build route map for unified traversal
   const routeRoots = new Map<string, string>();

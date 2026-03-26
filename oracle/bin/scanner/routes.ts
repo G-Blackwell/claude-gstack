@@ -174,13 +174,14 @@ export function detectFramework(root: string): FrameworkDetectionResult {
 // ─── Route Discovery Dispatcher ─────────────────────────────────────────────
 export function discoverRoutes(
   root: string,
-  detection: FrameworkDetectionResult
+  detection: FrameworkDetectionResult,
+  viteAliases: Record<string, string> = {}
 ): DiscoveredRoute[] {
   const routes: DiscoveredRoute[] = [];
 
   switch (detection.framework) {
     case "react-router":
-      routes.push(...discoverReactRouterRoutesAST(root, detection));
+      routes.push(...discoverReactRouterRoutesAST(root, detection, viteAliases));
       break;
     case "tanstack-router":
       routes.push(...discoverTanStackRoutes(root, detection));
@@ -234,7 +235,8 @@ export function discoverRoutes(
 
 function discoverReactRouterRoutesAST(
   root: string,
-  detection: FrameworkDetectionResult
+  detection: FrameworkDetectionResult,
+  viteAliases: Record<string, string> = {}
 ): DiscoveredRoute[] {
   const srcDir = path.join(root, "src");
   if (!fs.existsSync(srcDir)) return [];
@@ -276,7 +278,7 @@ function discoverReactRouterRoutesAST(
   const routes: DiscoveredRoute[] = [];
 
   // Collect import → lazy file mappings from the source
-  const importMap = buildImportMap(sourceFile, srcDir, root);
+  const importMap = buildImportMap(sourceFile, srcDir, root, viteAliases);
 
   // Walk AST for route definitions
   ts.forEachChild(sourceFile, function visit(node: ts.Node) {
@@ -431,14 +433,29 @@ function extractObjectRouteProps(
 function buildImportMap(
   sourceFile: ts.SourceFile,
   srcDir: string,
-  root: string
+  root: string,
+  viteAliases: Record<string, string> = {}
 ): Map<string, string> {
   const map = new Map<string, string>();
+
+  // Track import sources so we can follow wrapper functions to their definitions
+  const importSources = new Map<string, string>(); // funcName → moduleSpecifier
 
   ts.forEachChild(sourceFile, (node: ts.Node) => {
     // import Component from "./pages/Component"
     if (ts.isImportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
       const specifier = node.moduleSpecifier.text;
+
+      // Track all named imports for wrapper resolution (regardless of relative/alias)
+      if (node.importClause?.namedBindings && ts.isNamedImports(node.importClause.namedBindings)) {
+        for (const el of node.importClause.namedBindings.elements) {
+          importSources.set(el.name.text, specifier);
+        }
+      }
+      if (node.importClause?.name) {
+        importSources.set(node.importClause.name.text, specifier);
+      }
+
       if (!specifier.startsWith(".")) return;
 
       const resolvedPath = resolveImportSpecifier(specifier, srcDir, root);
@@ -464,6 +481,39 @@ function buildImportMap(
         if (lazyPath) {
           map.set(decl.name.text, lazyPath);
         }
+      }
+    }
+  });
+
+  // Second pass: resolve wrapper function calls like const X = createLazyRoute('key')
+  // Must run after first pass so we know which names are already resolved
+  ts.forEachChild(sourceFile, (node: ts.Node) => {
+    if (!ts.isVariableStatement(node)) return;
+
+    for (const decl of node.declarationList.declarations) {
+      if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+      if (map.has(decl.name.text)) continue; // Already resolved via lazy() or direct import
+
+      // const Component = wrapperFunc('routeKey')
+      if (!ts.isCallExpression(decl.initializer)) continue;
+      const callee = decl.initializer.expression;
+      if (!ts.isIdentifier(callee)) continue;
+      if (decl.initializer.arguments.length < 1) continue;
+      const arg = decl.initializer.arguments[0];
+      if (!ts.isStringLiteral(arg)) continue;
+
+      // Skip known non-wrapper calls (lazy, React.lazy are handled above)
+      if (callee.text === "lazy") continue;
+
+      const funcSource = importSources.get(callee.text);
+      if (!funcSource) continue;
+
+      // Follow the import → find a route map object → resolve the key
+      const resolved = resolveWrapperRouteMap(
+        funcSource, arg.text, srcDir, root, viteAliases
+      );
+      if (resolved) {
+        map.set(decl.name.text, resolved);
       }
     }
   });
@@ -538,6 +588,143 @@ function resolveImportSpecifier(specifier: string, srcDir: string, root: string)
   return null;
 }
 
+/** Resolve an import specifier that may use Vite aliases (e.g. @/pages/Dashboard) */
+function resolveSpecifierWithAliases(
+  specifier: string,
+  srcDir: string,
+  root: string,
+  viteAliases: Record<string, string>
+): string | null {
+  // Relative imports — use existing resolver
+  if (specifier.startsWith(".")) {
+    return resolveImportSpecifier(specifier, srcDir, root);
+  }
+
+  // Try each alias prefix (sort longest-first to match most specific)
+  const sorted = Object.entries(viteAliases).sort(
+    (a, b) => b[0].length - a[0].length
+  );
+  for (const [alias, aliasPath] of sorted) {
+    // Match "@" prefix for "@/..." or exact match
+    if (specifier === alias || specifier.startsWith(alias + "/")) {
+      const rest = specifier.slice(alias.length);
+      const resolved = path.join(aliasPath, rest);
+      const extensions = [".tsx", ".ts", ".jsx", ".js"];
+      for (const ext of extensions) {
+        if (fs.existsSync(resolved + ext)) return path.relative(root, resolved + ext);
+      }
+      for (const ext of extensions) {
+        const indexPath = path.join(resolved, `index${ext}`);
+        if (fs.existsSync(indexPath)) return path.relative(root, indexPath);
+      }
+      if (fs.existsSync(resolved)) return path.relative(root, resolved);
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Follow a wrapper function import to find a route map object and resolve
+ * a route key to its import path.
+ *
+ * Handles patterns like:
+ *   // route-preloader.ts
+ *   export const routes = { dashboard: () => import('@/pages/Dashboard'), ... }
+ *   export const createLazyRoute = (key) => lazy(() => routes[key]())
+ *
+ *   // App.tsx
+ *   const Dashboard = createLazyRoute('dashboard')
+ */
+function resolveWrapperRouteMap(
+  moduleSpecifier: string,
+  routeKey: string,
+  srcDir: string,
+  root: string,
+  viteAliases: Record<string, string>
+): string | null {
+  // Resolve the wrapper module file
+  const modulePath = resolveSpecifierWithAliases(moduleSpecifier, srcDir, root, viteAliases);
+  if (!modulePath) return null;
+
+  const absPath = path.resolve(root, modulePath);
+  if (!fs.existsSync(absPath)) return null;
+
+  const content = fs.readFileSync(absPath, "utf-8");
+  const sf = ts.createSourceFile(
+    absPath, content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX
+  );
+  const moduleDir = path.dirname(absPath);
+
+  // Scan top-level variable declarations for route map objects
+  // i.e. objects where values are () => import('...')
+  let result: string | null = null;
+
+  ts.forEachChild(sf, (node: ts.Node) => {
+    if (result) return;
+    if (!ts.isVariableStatement(node)) return;
+
+    for (const decl of node.declarationList.declarations) {
+      if (result) break;
+      if (!decl.initializer) continue;
+
+      // Handle `{ ... } as const` (TSAsExpression wrapping the object)
+      let objExpr = decl.initializer;
+      if (ts.isAsExpression(objExpr)) {
+        objExpr = objExpr.expression;
+      }
+
+      if (!ts.isObjectLiteralExpression(objExpr)) continue;
+
+      result = extractRouteMapEntry(objExpr, routeKey, sf, moduleDir, root, viteAliases);
+    }
+  });
+
+  return result;
+}
+
+/** Extract an import path from a route map entry: { key: () => import('...') } */
+function extractRouteMapEntry(
+  obj: ts.ObjectLiteralExpression,
+  key: string,
+  sourceFile: ts.SourceFile,
+  moduleDir: string,
+  root: string,
+  viteAliases: Record<string, string>
+): string | null {
+  for (const prop of obj.properties) {
+    if (!ts.isPropertyAssignment(prop)) continue;
+    const propName = prop.name.getText(sourceFile);
+    if (propName !== key) continue;
+
+    // Value should be () => import('...')
+    const init = prop.initializer;
+    if (!ts.isArrowFunction(init) && !ts.isFunctionExpression(init)) continue;
+
+    let body: ts.Node = init.body;
+    if (ts.isBlock(body)) {
+      for (const stmt of (body as ts.Block).statements) {
+        if (ts.isReturnStatement(stmt) && stmt.expression) {
+          body = stmt.expression;
+          break;
+        }
+      }
+    }
+
+    if (
+      ts.isCallExpression(body) &&
+      (body as ts.CallExpression).expression.kind === ts.SyntaxKind.ImportKeyword &&
+      (body as ts.CallExpression).arguments.length === 1 &&
+      ts.isStringLiteral((body as ts.CallExpression).arguments[0])
+    ) {
+      const specifier = ((body as ts.CallExpression).arguments[0] as ts.StringLiteral).text;
+      return resolveSpecifierWithAliases(specifier, moduleDir, root, viteAliases);
+    }
+  }
+
+  return null;
+}
+
 /** Resolve a route's element/component reference to a file path */
 function resolveRouteElement(
   element: string | undefined,
@@ -547,10 +734,10 @@ function resolveRouteElement(
 ): string | null {
   if (!element) return null;
 
-  // Extract component name from JSX: <Component /> or <Component>
-  const jsxMatch = element.match(/<(\w+)/);
-  if (jsxMatch) {
-    const componentName = jsxMatch[1];
+  // Extract ALL component names from JSX (handles wrappers like <Suspense><Dashboard /></Suspense>)
+  const jsxMatches = element.matchAll(/<(\w+)/g);
+  for (const match of jsxMatches) {
+    const componentName = match[1];
     const mapped = importMap.get(componentName);
     if (mapped) return mapped;
   }
